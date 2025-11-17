@@ -55,6 +55,8 @@ async def lifespan(app: FastAPI):
     print(f"📡 WebSocket: ws://localhost:8001/ws/video")
     print("="*60 + "\n")
     
+    plate_engine.initialize()
+
     yield
     
     # Shutdown
@@ -167,6 +169,7 @@ class SettingsUpdate(BaseModel):
 active_cameras: Dict[str, Any] = {}
 websocket_clients: List[WebSocket] = []
 detection_buffer = deque(maxlen=20)
+video_websockets: Dict[str, List[WebSocket]] = {}
 
 # ==================== PLATE RECOGNITION ENGINE ====================
 
@@ -357,72 +360,73 @@ plate_engine = PlateRecognitionEngine()
 # ==================== CAMERA PROCESSING ====================
 
 async def process_camera_stream(camera_id: str, camera_data: Dict[str, Any]):
-    """Process camera stream and detect plates"""
+    """Process camera stream, detect plates, and stream H.264 video."""
     camera_url = camera_data["url"]
     camera_type = camera_data["type"]
     fps = camera_data.get("fps", 15)
     
-    # Try to open real camera
     cap = None
-    frame_count = 0
-    is_demo_mode = False
+    ffmpeg_process = None
     
     try:
         if camera_type == "webcam":
-            # Try to parse as int for webcam index
             try:
-                cam_index = int(camera_url)
-                cap = cv2.VideoCapture(cam_index)
-            except:
+                cap = cv2.VideoCapture(int(camera_url))
+            except ValueError:
                 cap = cv2.VideoCapture(camera_url)
-        elif camera_type in ["rtsp", "http"]:
-            cap = cv2.VideoCapture(camera_url)
-        
-        if cap and cap.isOpened():
-            logger.info(f"Camera {camera_id} connected successfully")
         else:
-            logger.warning(f"Camera {camera_id} connection failed, using demo mode")
-            is_demo_mode = True
-            if cap:
-                cap.release()
-            cap = None
-    except Exception as e:
-        logger.error(f"Camera {camera_id} error during initialization: {e}")
-        is_demo_mode = True
-        cap = None
-    
-    while camera_id in active_cameras:
-        try:
-            # Try to read from real camera
-            if cap and cap.isOpened():
-                ret, frame = cap.read()
-                if not ret:
-                    logger.error(f"Camera {camera_id} failed to read frame, switching to demo mode")
-                    is_demo_mode = True
-                    cap.release()
-                    cap = None
-            
-            # Demo mode fallback
-            if is_demo_mode or cap is None:
-                frame = np.zeros((480, 640, 3), dtype=np.uint8)
-                color = (
-                    hash(camera_id) % 100 + 50,
-                    (hash(camera_id) * 2) % 100 + 50,
-                    (hash(camera_id) * 3) % 100 + 50
-                )
-                frame[:] = color
-                cv2.putText(frame, f"DEMO MODE - {camera_data['name']}", (10, 30),
-                           cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-                cv2.putText(frame, f"Camera not accessible", (10, 60),
-                           cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
-                cv2.putText(frame, f"URL: {camera_url}", (10, 90),
-                           cv2.FONT_HERSHEY_SIMPLEX, 0.4, (200, 200, 200), 1)
-            
-            # Resize frame if needed
-            if frame is not None and frame.shape[0] > 0:
-                frame = cv2.resize(frame, (640, 480))
-            
-            # Attempt plate detection (every 5th frame to save resources)
+            cap = cv2.VideoCapture(camera_url)
+
+        if not cap.isOpened():
+            raise IOError(f"Cannot open camera: {camera_url}")
+
+        logger.info(f"Camera {camera_id} connected successfully")
+        
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+
+        ffmpeg_command = [
+            str(ROOT_DIR / "ffmpeg" / "bin" / "ffmpeg.exe"),
+            '-f', 'rawvideo',
+            '-vcodec', 'rawvideo',
+            '-pix_fmt', 'bgr24',
+            '-s', f'{width}x{height}',
+            '-r', str(fps),
+            '-i', '-',
+            '-c:v', 'libx264',
+            '-pix_fmt', 'yuv420p',
+            '-preset', 'ultrafast',
+            '-f', 'rawvideo',
+            '-'
+        ]
+
+        ffmpeg_process = await asyncio.create_subprocess_exec(
+            *ffmpeg_command,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE
+        )
+
+        async def read_stdout():
+            while True:
+                data = await ffmpeg_process.stdout.read(1024)
+                if not data:
+                    break
+                if camera_id in video_websockets:
+                    for ws in video_websockets[camera_id]:
+                        try:
+                            await ws.send_bytes(data)
+                        except Exception:
+                            pass
+
+        asyncio.create_task(read_stdout())
+
+        frame_count = 0
+        while camera_id in active_cameras:
+            ret, frame = cap.read()
+            if not ret:
+                break
+
             detection_result = None
             if frame_count % 5 == 0:
                 detection_result = await plate_engine.detect_plate(frame)
@@ -431,10 +435,7 @@ async def process_camera_stream(camera_id: str, camera_data: Dict[str, Any]):
                 plate_text = detection_result["plate"]
                 confidence = detection_result["confidence"]
                 
-                # Check if plate is registered
-                plate_record = await db.plates.find_one({
-                    "plates": plate_text
-                }, {"_id": 0})
+                plate_record = await db.plates.find_one({"plates": plate_text}, {"_id": 0})
                 
                 status = "unknown"
                 owner_info = None
@@ -444,7 +445,6 @@ async def process_camera_stream(camera_id: str, camera_data: Dict[str, Any]):
                         status = "blocked"
                     else:
                         status = "allowed"
-                        # Trigger door opening
                         camera_info = await db.cameras.find_one({"id": camera_id}, {"_id": 0})
                         if camera_info:
                             door_info = await db.doors.find_one({"id": camera_info["door_id"]}, {"_id": 0})
@@ -459,14 +459,11 @@ async def process_camera_stream(camera_id: str, camera_data: Dict[str, Any]):
                         "apartment": f"{plate_record['block_name']} - {plate_record['apartment_number']}"
                     }
                 
-                # Draw detection on frame
                 bbox = detection_result["bbox"]
                 color_map = {"allowed": (0, 255, 0), "blocked": (0, 0, 255), "unknown": (0, 255, 255)}
                 cv2.rectangle(frame, (bbox[0], bbox[1]), (bbox[2], bbox[3]), color_map[status], 3)
-                cv2.putText(frame, plate_text, (bbox[0], bbox[1] - 10),
-                           cv2.FONT_HERSHEY_SIMPLEX, 0.9, color_map[status], 2)
+                cv2.putText(frame, plate_text, (bbox[0], bbox[1] - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.9, color_map[status], 2)
                 
-                # Save detection
                 _, buffer = cv2.imencode('.jpg', frame)
                 img_base64 = base64.b64encode(buffer).decode('utf-8')
                 
@@ -482,32 +479,30 @@ async def process_camera_stream(camera_id: str, camera_data: Dict[str, Any]):
                 await db.detections.insert_one(detection.model_dump())
                 detection_buffer.appendleft(detection.model_dump())
                 
-                # Broadcast to websocket clients
                 for ws_client in websocket_clients:
                     try:
-                        await ws_client.send_json({
-                            "type": "detection",
-                            "data": detection.model_dump()
-                        })
+                        await ws_client.send_json({"type": "detection", "data": detection.model_dump()})
                     except:
                         pass
+
+            if ffmpeg_process.stdin.is_closing():
+                break
             
-            # Store latest frame
-            _, buffer = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 50])
-            active_cameras[camera_id]["latest_frame"] = buffer.tobytes()
-            active_cameras[camera_id]["status"] = status if detection_result else "monitoring"
+            ffmpeg_process.stdin.write(frame.tobytes())
+            await ffmpeg_process.stdin.drain()
             
             frame_count += 1
             await asyncio.sleep(1.0 / fps)
-            
-        except Exception as e:
-            logger.error(f"Camera {camera_id} error: {e}")
-            await asyncio.sleep(1)
-    
-    # Cleanup
-    if cap:
-        cap.release()
-    logger.info(f"Camera {camera_id} stream stopped")
+
+    except Exception as e:
+        logger.error(f"Camera {camera_id} error: {e}")
+    finally:
+        if cap:
+            cap.release()
+        if ffmpeg_process:
+            ffmpeg_process.terminate()
+            await ffmpeg_process.wait()
+        logger.info(f"Camera {camera_id} stream stopped")
 
 # ==================== API ROUTES ====================
 
@@ -641,9 +636,7 @@ async def start_camera(camera_id: str):
         "name": camera["name"],
         "type": camera["type"],
         "url": camera["url"],
-        "fps": camera.get("fps", 15),
-        "latest_frame": None,
-        "status": "starting"
+        "fps": camera.get("fps", 15)
     }
     
     asyncio.create_task(process_camera_stream(camera_id, active_cameras[camera_id]))
@@ -655,22 +648,6 @@ async def stop_camera(camera_id: str):
         del active_cameras[camera_id]
     return {"message": "Camera stopped"}
 
-@api_router.get("/cameras/{camera_id}/stream")
-async def get_camera_stream(camera_id: str):
-    if camera_id not in active_cameras:
-        raise HTTPException(status_code=404, detail="Camera not active")
-    
-    def generate():
-        while camera_id in active_cameras:
-            frame = active_cameras[camera_id].get("latest_frame")
-            if frame:
-                yield (b'--frame\r\n'
-                       b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
-            else:
-                import time
-                time.sleep(0.1)
-    
-    return StreamingResponse(generate(), media_type="multipart/x-mixed-replace; boundary=frame")
 
 # Detections
 @api_router.get("/detections", response_model=List[Detection])
@@ -787,6 +764,18 @@ async def websocket_detections(websocket: WebSocket):
             # Keep connection alive
     except WebSocketDisconnect:
         websocket_clients.remove(websocket)
+
+@api_router.websocket("/ws/video/{camera_id}")
+async def websocket_video(websocket: WebSocket, camera_id: str):
+    await websocket.accept()
+    if camera_id not in video_websockets:
+        video_websockets[camera_id] = []
+    video_websockets[camera_id].append(websocket)
+    try:
+        while True:
+            await websocket.receive_text()  # Keep connection alive
+    except WebSocketDisconnect:
+        video_websockets[camera_id].remove(websocket)
 
 # Include router
 app.include_router(api_router)
