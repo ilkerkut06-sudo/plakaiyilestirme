@@ -1,5 +1,6 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import axios from "axios";
+import JSMpeg from "@cycjimmy/jsmpeg-player";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Play, Pause, Camera } from "lucide-react";
@@ -7,14 +8,16 @@ import { toast } from "sonner";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
+const WS_URL = `${BACKEND_URL.replace('https', 'wss').replace('http', 'ws')}/api/ws/video`;
 
 const CameraBox = ({ camera, position }) => {
   const [isActive, setIsActive] = useState(false);
   const [status, setStatus] = useState("stopped");
+  const videoWrapperRef = useRef(null);
+  const playerRef = useRef(null);
 
   const startCamera = async () => {
-    // Prevent starting if already active
-    if (isActive) return;
+    if (isActive || !camera) return;
     try {
       await axios.post(`${API}/cameras/${camera.id}/start`);
       setIsActive(true);
@@ -27,12 +30,15 @@ const CameraBox = ({ camera, position }) => {
   };
 
   const stopCamera = async () => {
-    // Prevent stopping if already stopped
-    if (!isActive) return;
+    if (!isActive || !camera) return;
     try {
       await axios.post(`${API}/cameras/${camera.id}/stop`);
       setIsActive(false);
       setStatus("stopped");
+      if (playerRef.current) {
+        playerRef.current.destroy();
+        playerRef.current = null;
+      }
       toast.info(`${camera.name} durduruldu`);
     } catch (error) {
       toast.error(`${camera.name} durdurulamadı`);
@@ -40,13 +46,27 @@ const CameraBox = ({ camera, position }) => {
     }
   };
 
-  // Auto-start camera when component mounts with a valid camera prop
+  useEffect(() => {
+    if (isActive && camera && videoWrapperRef.current) {
+      playerRef.current = new JSMpeg.Player(`${WS_URL}/${camera.id}`, {
+        canvas: videoWrapperRef.current.querySelector("canvas"),
+        audio: false,
+      });
+    }
+
+    return () => {
+      if (playerRef.current) {
+        playerRef.current.destroy();
+        playerRef.current = null;
+      }
+    };
+  }, [isActive, camera]);
+
   useEffect(() => {
     if (camera && !isActive) {
       startCamera();
     }
-    // No cleanup function to stop camera on unmount, so it stays active
-  }, [camera]); // Dependency array ensures this runs when camera prop is available
+  }, [camera]);
 
   const toggleCamera = () => {
     if (isActive) {
@@ -58,9 +78,9 @@ const CameraBox = ({ camera, position }) => {
 
   const statusColors = {
     monitoring: "border-zinc-700",
-    allowed: "border-green-500 status-allowed",
-    blocked: "border-red-500 status-blocked",
-    unknown: "border-yellow-500 status-unknown",
+    allowed: "border-green-500",
+    blocked: "border-red-500",
+    unknown: "border-yellow-500",
     stopped: "border-zinc-800",
   };
 
@@ -70,16 +90,10 @@ const CameraBox = ({ camera, position }) => {
       className={`camera-box bg-zinc-900 border-2 ${statusColors[status]} transition-all duration-300 overflow-hidden`}
     >
       <div className="aspect-video bg-zinc-950 relative flex items-center justify-center">
-        {isActive ? (
-          <img
-            src={`${API}/cameras/${camera.id}/stream`}
-            alt={camera.name}
-            className="w-full h-full object-cover"
-            onError={(e) => {
-              e.target.style.display = "none";
-              setStatus("stopped");
-            }}
-          />
+        {isActive && camera ? (
+          <div ref={videoWrapperRef} className="w-full h-full">
+            <canvas className="w-full h-full"></canvas>
+          </div>
         ) : (
           <div className="flex flex-col items-center gap-3">
             <Camera className="h-12 w-12 text-zinc-700" />
@@ -87,7 +101,6 @@ const CameraBox = ({ camera, position }) => {
           </div>
         )}
 
-        {/* Status indicator */}
         {isActive && (
           <div className="absolute top-2 left-2 flex items-center gap-2 bg-black/60 backdrop-blur-sm px-3 py-1 rounded-full">
             <div className="h-2 w-2 rounded-full bg-red-500 pulse" />
